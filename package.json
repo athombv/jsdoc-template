@@ -3,6 +3,6 @@
   "version": "0.0.0",
   "private": true,
   "devDependencies": {
-    "@athombv/jsdoc-template": "1.6.2"
+    "@athombv/jsdoc-template": "1.6.3"
   }
 }
