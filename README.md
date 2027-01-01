@@ -71,7 +71,7 @@ npm link @athombv/jsdoc-template
 ## Publishing
 1. Bump the version on `master` via the [Version workflow](https://github.com/athombv/jsdoc-template/actions/workflows/version.yaml).
 2. Merge `master` to `production` - this will automatically publish the release to npmjs.org via OIDC (Trusted Publisher).
-3. Create PRs in dependent repos via the [Update Dependents workflow](https://github.com/athombv/jsdoc-template/actions/workflows/update-dependents.yaml). This will automatically discover repos in the `athombv` org that use `@athombv/jsdoc-template` and open PRs to update them to the new version.
+3. After publishing, the [Update Dependents workflow](https://github.com/athombv/jsdoc-template/actions/workflows/update-dependents.yaml) discovers repositories in `athombv` that use `@athombv/jsdoc-template`. It opens one update PR per repository and refreshes that PR on subsequent releases until it is merged or closed.
 
 
 ## Configuration
