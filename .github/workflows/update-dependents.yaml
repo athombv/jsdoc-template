@@ -50,6 +50,7 @@ jobs:
 
       - name: Discover dependent repos
         id: discover
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.HOMEY_GITHUB_ACTIONS_BOT_PERSONAL_ACCESS_TOKEN }}
           SOURCE_REPO: ${{ github.repository }}
@@ -72,9 +73,11 @@ jobs:
 
           echo "Found dependent repos:"
           echo "$REPOS"
-          echo "repos<<EOF" >> "$GITHUB_OUTPUT"
-          echo "$REPOS" >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
+          {
+            echo "repos<<EOF"
+            echo "$REPOS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create or update PRs in dependent repos
         if: steps.discover.outputs.repos != ''
@@ -105,14 +108,6 @@ jobs:
               continue
             fi
 
-            if ! EXISTING_PR=$(gh pr list --repo "$REPO" --head "$BRANCH_NAME" --state open \
-              --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false))[0].number // empty'); then
-              echo "FAIL: Could not check for an existing PR in $REPO"
-              FAILURES=$((FAILURES + 1))
-              SUMMARY="${SUMMARY}\n  FAIL: ${REPO} (PR lookup failed)"
-              continue
-            fi
-
             # Clone the repo
             WORK_DIR=$(mktemp -d)
             if ! gh repo clone "$REPO" "$WORK_DIR" -- --depth 1 2>&1; then
@@ -126,14 +121,11 @@ jobs:
 
             cd "$WORK_DIR"
 
-            # Configure git to use the token for pushing
-            git config credential.helper '!f() { echo "username=x-access-token"; echo "password=${GH_TOKEN}"; }; f'
-
-            # Check current version in package.json
-            CURRENT=$(jq -r '
-              (.devDependencies // {} | .["@athombv/jsdoc-template"] // empty),
-              (.dependencies // {} | .["@athombv/jsdoc-template"] // empty)
-            ' package.json 2>/dev/null | head -1)
+            # Search can also return repositories with only a nested package.json.
+            CURRENT=""
+            if [ -f package.json ]; then
+              CURRENT=$(jq -r '.devDependencies["@athombv/jsdoc-template"] // .dependencies["@athombv/jsdoc-template"] // empty' package.json)
+            fi
 
             if [ -z "$CURRENT" ]; then
               echo "SKIP: @athombv/jsdoc-template not found in package.json"
@@ -149,8 +141,28 @@ jobs:
 
             # Extract semver prefix (^, ~, or empty)
             PREFIX=$(echo "$CURRENT" | sed -E 's/^([^0-9]*).*/\1/')
-
             NEW_SPEC="${PREFIX}${VERSION}"
+
+            # Skip before npm can rewrite unrelated lockfile metadata.
+            if [ "$CURRENT" = "$NEW_SPEC" ]; then
+              echo "SKIP: Already up to date"
+              SKIPS=$((SKIPS + 1))
+              SUMMARY="${SUMMARY}\n  SKIP: ${REPO} (already up to date)"
+              cd - > /dev/null
+              rm -rf "$WORK_DIR"
+              continue
+            fi
+
+            if ! EXISTING_PR=$(gh pr list --repo "$REPO" --head "$BRANCH_NAME" --state open \
+              --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false))[0].number // empty'); then
+              echo "FAIL: Could not check for an existing PR in $REPO"
+              FAILURES=$((FAILURES + 1))
+              SUMMARY="${SUMMARY}\n  FAIL: ${REPO} (PR lookup failed)"
+              cd - > /dev/null
+              rm -rf "$WORK_DIR"
+              continue
+            fi
+
             echo "Updating: $CURRENT -> $NEW_SPEC"
 
             # Create branch
@@ -164,20 +176,26 @@ jobs:
               if .devDependencies["@athombv/jsdoc-template"] then
                 .devDependencies["@athombv/jsdoc-template"] = $new
               else . end
-            ' package.json > package.json.tmp && mv package.json.tmp package.json
+            ' package.json > package.json.tmp
+            mv package.json.tmp package.json
 
-            # Strip any leftover @athombv -> GitHub Packages mapping from .npmrc
-            # so the new version resolves from npmjs.org. Remove the file when
-            # nothing meaningful remains.
+            # Remove only the legacy GitHub Packages mapping for @athombv.
             if [ -f .npmrc ]; then
-              sed -i '/@athombv:registry/d; /npm.pkg.github.com/d' .npmrc
+              sed -i -E '\|^\s*@athombv:registry\s*=\s*https://npm\.pkg\.github\.com/?\s*$|d' .npmrc
               if [ ! -s .npmrc ] || ! grep -qv '^\s*$' .npmrc; then
                 rm -f .npmrc
               fi
             fi
 
             # Update lockfile
-            npm install --package-lock-only --ignore-scripts
+            if ! npm install --package-lock-only --ignore-scripts; then
+              echo "FAIL: Could not update lockfile in $REPO"
+              FAILURES=$((FAILURES + 1))
+              SUMMARY="${SUMMARY}\n  FAIL: ${REPO} (lockfile update failed)"
+              cd - > /dev/null
+              rm -rf "$WORK_DIR"
+              continue
+            fi
 
             # Commit and push
             git config user.name "github-actions[bot]"
@@ -201,6 +219,10 @@ jobs:
             TITLE="chore: update @athombv/jsdoc-template to ${NEW_SPEC}"
             git commit -m "$TITLE"
 
+            # Expand GH_TOKEN only when Git calls the helper.
+            # shellcheck disable=SC2016
+            git config credential.helper '!f() { echo "username=x-access-token"; echo "password=${GH_TOKEN}"; }; f'
+
             if ! git push --force origin "$BRANCH_NAME" 2>&1; then
               echo "FAIL: Could not push to $REPO"
               FAILURES=$((FAILURES + 1))
@@ -220,19 +242,21 @@ jobs:
             )
 
             if [ -n "$EXISTING_PR" ]; then
-              PR_COMMAND=(edit "$EXISTING_PR")
+              # gh pr edit queries organization data that the bot cannot read.
+              PR_COMMAND=(api --method PATCH "repos/$REPO/pulls/$EXISTING_PR"
+                -f "title=$TITLE" -f "body=$BODY" --jq '.html_url')
             else
-              PR_COMMAND=(create --head "$BRANCH_NAME")
+              PR_COMMAND=(pr create --repo "$REPO" --head "$BRANCH_NAME" --title "$TITLE" --body "$BODY")
             fi
 
-            if PR_URL=$(gh pr "${PR_COMMAND[@]}" --repo "$REPO" --title "$TITLE" --body "$BODY"); then
-              echo "SUCCESS: ${PR_COMMAND[0]} PR -> $PR_URL"
+            if PR_URL=$(gh "${PR_COMMAND[@]}"); then
+              echo "SUCCESS: $PR_URL"
               SUCCESSES=$((SUCCESSES + 1))
               SUMMARY="${SUMMARY}\n  OK: ${REPO} -> ${PR_URL}"
             else
-              echo "FAIL: Could not ${PR_COMMAND[0]} PR in $REPO"
+              echo "FAIL: Could not create or update PR in $REPO"
               FAILURES=$((FAILURES + 1))
-              SUMMARY="${SUMMARY}\n  FAIL: ${REPO} (PR ${PR_COMMAND[0]} failed)"
+              SUMMARY="${SUMMARY}\n  FAIL: ${REPO} (PR creation or update failed)"
             fi
 
             cd - > /dev/null
@@ -251,5 +275,6 @@ jobs:
 
           if [ "$FAILURES" -gt 0 ]; then
             echo ""
-            echo "::warning::${FAILURES} repo(s) failed to update"
+            echo "::error::${FAILURES} repo(s) failed to update"
+            exit 1
           fi
